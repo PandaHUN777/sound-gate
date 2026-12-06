@@ -1,11 +1,13 @@
 """Signal measurements and configurable defect thresholds."""
 
 import math
+import warnings
 import wave
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy.io import wavfile
 from scipy.ndimage import maximum_filter1d
 from scipy.signal import butter, correlate, resample_poly, sosfilt
 
@@ -38,8 +40,34 @@ class Thresholds:
     seam_ac: float = 0.6
 
 
+def _load_extensible_pcm16(path: Path) -> tuple[np.ndarray, int]:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="Reached EOF prematurely", category=wavfile.WavFileWarning)
+        try:
+            rate, samples = wavfile.read(str(path))
+        except wavfile.WavFileWarning as error:
+            raise ValueError("WAV audio data is truncated") from error
+    if samples.dtype.kind != "i" or samples.dtype.itemsize != 2:
+        raise ValueError("expected a 16-bit PCM WAV file")
+    if rate < MIN_SAMPLE_RATE:
+        raise ValueError(f"sample rate must be at least {MIN_SAMPLE_RATE} Hz")
+    if not samples.size:
+        raise ValueError("WAV contains no audio frames")
+    if samples.ndim == 1:
+        samples = samples[:, None]
+    return samples.mean(axis=1) / 32768, rate
+
+
 def load_wav(path: Path) -> tuple[np.ndarray, int]:
-    with wave.open(str(path), "rb") as source:
+    try:
+        source = wave.open(str(path), "rb")
+    except wave.Error as error:
+        # Python before 3.12 does not recognize the WAVE_FORMAT_EXTENSIBLE tag.
+        if str(error) != f"unknown format: {0xFFFE}":
+            raise
+        return _load_extensible_pcm16(path)
+
+    with source:
         rate = source.getframerate()
         channels = source.getnchannels()
         frame_count = source.getnframes()

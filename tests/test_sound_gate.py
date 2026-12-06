@@ -1,4 +1,5 @@
 import json
+import struct
 import subprocess
 import sys
 import wave
@@ -125,6 +126,55 @@ def test_json_and_exit_code(clips, name, exit_code, status):
     assert row["defects"] == ([] if name == "clean" else [name])
     assert row["sample_rate_hz"] == RATE
     assert row["floor_8k_dbfs"] is None
+
+
+def write_extensible_wav(path, samples, rate=RATE, float_subformat=False):
+    channels = samples.shape[1]
+    width = 4 if float_subformat else 2
+    bit_depth = width * 8
+    subformat = bytes.fromhex("0300000000001000800000aa00389b71" if float_subformat else
+                              "0100000000001000800000aa00389b71")
+    fmt = (struct.pack("<HHIIHHHHI", 0xFFFE, channels, rate, rate * channels * width,
+                       channels * width, bit_depth, 22, bit_depth, (1 << channels) - 1) + subformat)
+    data = samples.astype("<f4" if float_subformat else "<i2").tobytes()
+    body = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(data)) + data
+    path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+    return path
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_extensible_pcm_matches_plain_wav(tmp_path, channels):
+    clean = tone(amplitude=0.15)
+    signals = np.column_stack([clean] if channels == 1 else [clean, clean / 2])
+    pcm = (signals * 32768).astype("<i2")
+    plain_path = write_wav(tmp_path / "plain.wav", signals)
+    extended_path = write_extensible_wav(tmp_path / "extended.wav", pcm)
+
+    result = run_cli("--json", plain_path, extended_path)
+    assert result.returncode == 0, (result.stderr, result.stdout)
+    assert not result.stderr
+    plain, extended = (json.loads(row) for row in result.stdout.splitlines())
+    assert plain.pop("file") == str(plain_path)
+    assert extended.pop("file") == str(extended_path)
+    assert extended == plain
+    assert extended["status"] == "pass"
+
+
+@pytest.mark.parametrize("kind", ["truncated", "empty", "low_rate", "float"])
+def test_extensible_invalid_wav_is_exit_code_two(tmp_path, kind):
+    rate = 4000 if kind == "low_rate" else RATE
+    samples = np.zeros((0 if kind == "empty" else rate, 2), dtype="<i2")
+    path = write_extensible_wav(tmp_path / "invalid.wav", samples, rate, float_subformat=kind == "float")
+    if kind == "truncated":
+        path.write_bytes(path.read_bytes()[:-4])
+
+    result = run_cli("--json", path)
+    assert result.returncode == 2, (result.stderr, result.stdout)
+    assert not result.stderr
+    row = json.loads(result.stdout)
+    assert row["status"] == "error"
+    if kind != "float":
+        assert {"truncated": "truncated", "empty": "no audio frames", "low_rate": "at least 8000"}[kind] in row["error"]
 
 
 @pytest.mark.parametrize("kind", ["missing", "invalid", "empty", "truncated", "wrong_depth", "low_rate"])
